@@ -1,6 +1,6 @@
 module github.com/openctemio/connector-tenable
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/openctemio/contract v1.5.1
