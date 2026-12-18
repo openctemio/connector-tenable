@@ -142,7 +142,7 @@ func newClient(inst *Instance, o clientOptions) (*Client, error) {
 				return nil, fmt.Errorf("tenable.sc: %s did not resolve", host)
 			}
 			for _, ip := range ips {
-				if blocked(ip.IP) {
+				if blocked(ip.IP) || inst.Managed.denied(ip.IP) {
 					return nil, fmt.Errorf("%w: %s", ErrBlockedAddress, ip.IP)
 				}
 			}

@@ -52,11 +52,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(sensorkit.ExitUsage)
 	}
-	if cfg == nil {
-		fmt.Fprintln(os.Stderr, "Error: no Tenable.sc instance is configured: write "+tenablesc.DefaultConfigPath+
-			" (or pass -config, or set "+tenablesc.EnvConfig+" or the TENABLE_SC_* shorthand)")
+	managed, err := tenablesc.LoadManaged(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(sensorkit.ExitUsage)
 	}
+	if cfg == nil && managed != nil {
+		// The connector bundled with the platform: every job names the
+		// organization's endpoint and carries its keys sealed.
+		cfg = &tenablesc.Config{}
+	}
+	if cfg == nil {
+		fmt.Fprintln(os.Stderr, "Error: no Tenable.sc instance is configured: write "+tenablesc.DefaultConfigPath+
+			" (or pass -config, or set "+tenablesc.EnvConfig+" or the TENABLE_SC_* shorthand), or set "+
+			tenablesc.EnvManaged+"=1 when the platform runs this connector for its organizations")
+		os.Exit(sensorkit.ExitUsage)
+	}
+	cfg.Managed = managed
 
 	kit, err := sensorkit.New(sensorkit.Options{
 		Name: "connector-tenable", Version: Version, ProductName: "openctemio-connector-tenable",

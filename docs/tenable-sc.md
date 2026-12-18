@@ -90,6 +90,35 @@ file and `TENABLE_SC_URL`. There is no option to skip TLS verification.
   (honouring `Retry-After`, at most 60 s, 5 attempts). 401 and 403 are never
   retried.
 
+## Managed mode (run by the platform)
+
+An OpenCTEM installation can run this connector itself, next to the
+platform, so an organization whose Tenable.sc the platform's network reaches
+installs nothing ("This platform" in the integration dialog). The installer
+starts it with:
+
+| Setting | Meaning |
+|---|---|
+| `TENABLE_SC_MANAGED=1` | Take jobs that name an organization's endpoint. Without it such jobs are refused. |
+| `TENABLE_SC_DENY_RANGES` | Comma-separated CIDR ranges or addresses of the installation itself (its database, cache and API networks). An endpoint that resolves into one is refused before TLS, so no key is sent. |
+
+In managed mode the connector has no config file and holds no key:
+
+- each job carries, in its signed payload, the endpoint the organization
+  entered: the `https` URL, an optional CA certificate (TLS verification is
+  always on), the operations it allows (`sync`, `scan`), its repositories,
+  and for scans its policies, scan repositories and zones;
+- the API keys arrive only as the job's sealed `connector_key` secret, for
+  that integration, fetched for the one task and forgotten after it; they
+  are never written to disk or logs;
+- private addresses are allowed, loopback, link-local, metadata, CGNAT and
+  multicast addresses and the installation's own ranges are not;
+- repository rotation (`recycle`, `purge`) needs an administrator key and is
+  not offered.
+
+A connector you run yourself (with a config file) refuses managed jobs
+unless `TENABLE_SC_MANAGED=1` is set, and never uses its own keys for them.
+
 ## Scan launch (connector_scan)
 
 When an instance allows `scan`, the connector runs `connector_scan` commands
