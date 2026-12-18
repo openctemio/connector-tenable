@@ -60,6 +60,10 @@ type SyncPayload struct {
 	Include           []string `json:"include,omitempty"`
 	MinSeverity       *int     `json:"min_severity,omitempty"`
 	Repositories      []int    `json:"repositories,omitempty"`
+	// Endpoint: a managed job (managed.go). Instance is then empty.
+	Endpoint *EndpointPayload `json:"endpoint,omitempty"`
+	// Secrets is the platform's secret list (sdk-go reads it).
+	Secrets json.RawMessage `json:"secrets,omitempty"`
 }
 
 // SyncExecutor runs connector_sync commands.
@@ -71,6 +75,7 @@ type SyncExecutor struct {
 
 	now       func() time.Time
 	newClient func(*Instance) (*Client, error)
+	keys      keySource
 }
 
 // NewSyncExecutor returns the executor for cfg.
@@ -101,6 +106,9 @@ func (e *SyncExecutor) Execute(ctx context.Context, cmd *core.Command) (*core.Co
 	}
 	job, err := e.admit(cmd.Payload)
 	if err != nil {
+		return nil, err
+	}
+	if job.inst, err = withKeys(ctx, job.inst, "sync", e.keys); err != nil {
 		return nil, err
 	}
 	newClient := e.newClient
@@ -157,9 +165,9 @@ func (e *SyncExecutor) admit(raw json.RawMessage) (*syncJob, error) {
 	if p.Scanner != ToolName {
 		return nil, fmt.Errorf("%w: scanner must be %q", ErrRefused, ToolName)
 	}
-	inst := e.Config.Instance(p.Instance)
-	if inst == nil {
-		return nil, fmt.Errorf("%w: no Tenable.sc instance %q is configured on this sensor", ErrRefused, sanitizeText(p.Instance, 64))
+	inst, err := e.Config.jobInstance(p.Endpoint, p.Instance, p.IntegrationID, OperationSync)
+	if err != nil {
+		return nil, err
 	}
 	if !inst.Allow.Operations[OperationSync] {
 		return nil, fmt.Errorf("%w: the sensor owner does not allow sync on instance %q", ErrRefused, inst.Name)

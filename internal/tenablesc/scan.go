@@ -80,6 +80,11 @@ type ScanPayload struct {
 	ScanRunID     string   `json:"scan_run_id,omitempty"`
 	ScanRunStepID string   `json:"scan_run_step_id,omitempty"`
 	HostKeys      []string `json:"host_keys,omitempty"`
+
+	// Endpoint: a managed job (managed.go). Instance is then empty.
+	Endpoint *EndpointPayload `json:"endpoint,omitempty"`
+	// Secrets is the platform's secret list (sdk-go reads it).
+	Secrets json.RawMessage `json:"secrets,omitempty"`
 }
 
 // LicenceGuard is the capacity a coverage batch needs before it launches:
@@ -126,6 +131,7 @@ type ScanExecutor struct {
 
 	now          func() time.Time
 	newClient    func(*Instance) (*Client, error)
+	keys         keySource
 	pollInterval time.Duration
 	sleep        func(ctx context.Context, d time.Duration) error
 }
@@ -139,6 +145,9 @@ func NewScanExecutor(cfg *Config, p Pusher, policy TargetChecker) *ScanExecutor 
 func (c *Config) AllowsScans() bool {
 	if c == nil {
 		return false
+	}
+	if c.Managed != nil {
+		return true
 	}
 	for _, in := range c.Instances {
 		if in != nil && in.Allow.Operations[OperationScan] {
@@ -177,6 +186,9 @@ func (e *ScanExecutor) Execute(ctx context.Context, cmd *core.Command) (*core.Co
 	}
 	job, err := e.admit(ctx, cmd.Payload)
 	if err != nil {
+		return nil, err
+	}
+	if job.inst, err = withKeys(ctx, job.inst, "scan", e.keys); err != nil {
 		return nil, err
 	}
 	newClient := e.newClient
@@ -244,9 +256,9 @@ func (e *ScanExecutor) admit(ctx context.Context, raw json.RawMessage) (*scanJob
 	if p.Scanner != ToolName {
 		return nil, fmt.Errorf("%w: scanner must be %q", ErrRefused, ToolName)
 	}
-	inst := e.Config.Instance(p.Instance)
-	if inst == nil {
-		return nil, fmt.Errorf("%w: no Tenable.sc instance %q is configured on this sensor", ErrRefused, sanitizeText(p.Instance, 64))
+	inst, err := e.Config.jobInstance(p.Endpoint, p.Instance, p.IntegrationID, OperationScan)
+	if err != nil {
+		return nil, err
 	}
 	a := inst.Allow
 	if !a.Operations[OperationScan] {

@@ -111,6 +111,9 @@ func (s Secret) Empty() bool { return s.v == "" }
 // Config is the loaded connector config. Nil means the connector is off.
 type Config struct {
 	Instances []*Instance
+	// Managed, when set, also takes jobs that name an organization's
+	// endpoint (managed.go); nil: only the configured instances.
+	Managed *Managed
 }
 
 // Instance returns the instance named name, or nil.
@@ -157,6 +160,11 @@ type Instance struct {
 	// Purge is the rotation repository this sensor may purge the previous
 	// batch's addresses from; nil: off.
 	Purge *Purge
+	// IntegrationID and Managed are set on the instance of a managed job
+	// (managed.go): the integration whose keys the job carries, and the
+	// managed-mode rules (the installation's own ranges are refused).
+	IntegrationID string
+	Managed       *Managed
 }
 
 // Recycle names the two rotation repositories a coverage batch alternates

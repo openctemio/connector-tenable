@@ -16,12 +16,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 
 	"github.com/openctemio/sdk-go/pkg/core"
 	"github.com/openctemio/sdk-go/pkg/sensorkit"
+	"github.com/openctemio/sdk-go/pkg/sensorkit/identity"
 
 	"github.com/openctemio/connector-tenable/internal/tenablesc"
 )
@@ -52,10 +54,25 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(sensorkit.ExitUsage)
 	}
+	managed, err := tenablesc.LoadManaged(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(sensorkit.ExitUsage)
+	}
+	if cfg == nil && managed != nil {
+		// The connector bundled with the platform: every job names the
+		// organization's endpoint and carries its keys sealed.
+		cfg = &tenablesc.Config{}
+	}
 	if cfg == nil {
 		fmt.Fprintln(os.Stderr, "Error: no Tenable.sc instance is configured: write "+tenablesc.DefaultConfigPath+
-			" (or pass -config, or set "+tenablesc.EnvConfig+" or the TENABLE_SC_* shorthand)")
+			" (or pass -config, or set "+tenablesc.EnvConfig+" or the TENABLE_SC_* shorthand), or set "+
+			tenablesc.EnvManaged+"=1 when the platform runs this connector for its organizations")
 		os.Exit(sensorkit.ExitUsage)
+	}
+	cfg.Managed = managed
+	if managed != nil {
+		clearEnrollmentHold(os.Getenv(sensorkit.EnvStateDir))
 	}
 
 	kit, err := sensorkit.New(sensorkit.Options{
@@ -92,4 +109,23 @@ type localPolicy struct {
 
 func (p localPolicy) CheckTarget(ctx context.Context, target string) error {
 	return p.current().CheckTarget(ctx, target)
+}
+
+// clearEnrollmentHold lets the connector the platform runs enroll at once
+// when it is started again. Its installer registers the enrollment token
+// only once the installation has its one organization; until then the
+// platform refuses the token and the SDK holds further attempts (up to six
+// hours, kept in the state directory). An operator who created the
+// organization and ran the installer again restarts the connector to enroll
+// now. Only a connector without an identity is affected; the hold still
+// spaces attempts while the process runs.
+func clearEnrollmentHold(stateDir string) {
+	if stateDir == "" {
+		return
+	}
+	store := identity.NewStore(stateDir)
+	if _, _, err := store.Load(); !errors.Is(err, identity.ErrNoIdentity) {
+		return
+	}
+	store.ClearHold()
 }
