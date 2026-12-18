@@ -3,8 +3,8 @@ module github.com/openctemio/connector-tenable
 go 1.27.5
 
 require (
-	github.com/openctemio/contract v1.6.1-0.20261218084450-d04d0f9707d2
-	github.com/openctemio/sdk-go v0.52.1-0.20261218085108-411275bc56e8
+	github.com/openctemio/contract v1.6.1-0.20261218085703-36572d34330a
+	github.com/openctemio/sdk-go v0.52.1-0.20261218094422-c330f06750a5
 	golang.org/x/time v0.16.0
 	gopkg.in/yaml.v3 v3.0.1
 )

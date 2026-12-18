@@ -35,8 +35,8 @@ github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsRe
 github.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
-github.com/openctemio/contract v1.6.1-0.20261218084450-d04d0f9707d2 h1:fSYlWqI1COk3DYE4MuQ82vxaHbRNepMP5G50fKY64qs=
-github.com/openctemio/contract v1.6.1-0.20261218084450-d04d0f9707d2/go.mod h1:HxX5pwiijz4RjtUWUjbqsFMIUPMOPx4kyPnsoXVhwW4=
+github.com/openctemio/contract v1.6.1-0.20261218085703-36572d34330a h1:em2Nymw04M2nqBHsbpK8VQtFLEKQMzFEd/c+Sqnfgxs=
+github.com/openctemio/contract v1.6.1-0.20261218085703-36572d34330a/go.mod h1:HxX5pwiijz4RjtUWUjbqsFMIUPMOPx4kyPnsoXVhwW4=
 github.com/openctemio/contract/syncfeed v0.0.0-20261203050518-76aa4b6c7dc4 h1:FGby4io+6rvUUIX3Sd0g/8Ij111BoR9vmkNzDxG1Ce0=
 github.com/openctemio/contract/syncfeed v0.0.0-20261203050518-76aa4b6c7dc4/go.mod h1:LNQYWILru2Vrzs6a4uaxhJ75puNw7yszJP3++i8Y0R4=
 github.com/openctemio/ctis/v2 v2.0.5 h1:m/mcbfWvEjmNnNcwltspyRUjU7Q5SmPvinPmYlox7Qs=
@@ -51,8 +51,8 @@ github.com/openctemio/ctis/v2/interop/sarif v0.2.0 h1:LPOTT/27Q+5D8Mi+6nOYyl95sL
 github.com/openctemio/ctis/v2/interop/sarif v0.2.0/go.mod h1:ARJgk9nOK/kzPmXymt41HVP+aOn+j8BGDO8YRKCJUzQ=
 github.com/openctemio/ctis/v2/interop/spdx v0.1.0 h1:K5TuTScidghvGRvsvL6UR9uzQuAyQpR+S7b90ExdwMI=
 github.com/openctemio/ctis/v2/interop/spdx v0.1.0/go.mod h1:Z2QqE5zD0X6reTQxcbsXPDM9vD7T0DvofSFNEkr/0RY=
-github.com/openctemio/sdk-go v0.52.1-0.20261218085108-411275bc56e8 h1:6gH6+pRpyVXBr+R5ELwYWz9bTSy4p8SHdG47NISEbzs=
-github.com/openctemio/sdk-go v0.52.1-0.20261218085108-411275bc56e8/go.mod h1:9odfxvX3fYp+zP9NUCmX+kJVqJ3Q8/sXgPAqmWIelxA=
+github.com/openctemio/sdk-go v0.52.1-0.20261218094422-c330f06750a5 h1:XvkiqBeBHmPJDNsoXM2n1RdLwSrKqGUMR/MUzXnN+58=
+github.com/openctemio/sdk-go v0.52.1-0.20261218094422-c330f06750a5/go.mod h1:q9gjOVZraHRwehlynjvvrYbunxCcAf5DQ393sp5W4zQ=
 github.com/prometheus/client_golang v1.25.0 h1:cDtW1TcFsMi1RJc8khwCKB4VhzwV04aKqbYtNOXuiK0=
 github.com/prometheus/client_golang v1.25.0/go.mod h1:j2X/4/kaQHLPnmyEU8zjmkndo1T317VpCIQEml8LTKk=
 github.com/prometheus/client_model v0.6.3 h1:O0jaTVAYNxTHYInEPFJt5I3+sN8zqBtVMPTB1qyxiEo=
