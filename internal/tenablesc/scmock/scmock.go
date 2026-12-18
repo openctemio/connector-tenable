@@ -33,7 +33,17 @@
 //     repository, removes the addresses of its TARGET preference at once
 //     (Tenable knowledge base, "Remove IPs from repositories");
 //   - analysis filters it cannot read are ignored (the API reference says
-//     filter operators are not validated), so a caller must check rows.
+//     filter operators are not validated), so a caller must check rows;
+//   - the cumulative database holds the open results of the repositories'
+//     data, the patched (mitigated) database the results marked mitigated,
+//     with hasBeenMitigated and lastMitigated; firstSeen, lastSeen and
+//     lastMitigated are Unix seconds sent as strings, and the lastSeen and
+//     lastMitigated filters take "<from days>:<to days>" ago;
+//   - a page holds at most MaxPageSize rows, whatever endOffset asked.
+//
+// Fault injects transport answers (an expired key mid-sync, rate limiting,
+// a gateway error) by request number, and AnalysisQueries records what the
+// caller asked, so tests can follow paging and filters.
 //
 // It is not the product: nothing here is a statement about undocumented
 // behaviour. It never listens on its own; callers serve Handler().
@@ -74,6 +84,13 @@ type Vuln struct {
 	Synopsis string  `json:"synopsis,omitempty"`
 	Solution string  `json:"solution,omitempty"`
 	Family   string  `json:"family,omitempty"`
+	// Mitigated results are in the patched database only.
+	Mitigated bool `json:"mitigated,omitempty"`
+	// FirstSeen, LastSeen and LastMitigated are Unix seconds; 0 is the
+	// mock's now (LastMitigated: none).
+	FirstSeen     int64 `json:"first_seen,omitempty"`
+	LastSeen      int64 `json:"last_seen,omitempty"`
+	LastMitigated int64 `json:"last_mitigated,omitempty"`
 }
 
 // Host is one address of the simulated network.
@@ -86,6 +103,8 @@ type Host struct {
 	// Alive hosts reply to a scan; others are dead (absent from results).
 	Alive bool   `json:"alive"`
 	Vulns []Vuln `json:"vulns,omitempty"`
+	// LastSeen is when the host was last seen, Unix seconds (0: now).
+	LastSeen int64 `json:"last_seen,omitempty"`
 }
 
 // Named is an id and a name (repositories, policies, zones).
@@ -125,6 +144,37 @@ type Options struct {
 	// MaxTimeReached makes every scan reach its maximum duration: it ends
 	// Partial and Tenable.sc creates a rollover scan for the rest.
 	MaxTimeReached bool
+	// Seed lists, per repository id, the addresses whose data the
+	// repository already holds (earlier scans), so a sync reads them.
+	Seed map[int][]string `json:"seed,omitempty"`
+	// MaxPageSize caps the rows of one analysis page (0: no cap).
+	MaxPageSize int `json:"max_page_size,omitempty"`
+	// Now is the mock's clock (default time.Now).
+	Now func() time.Time `json:"-"`
+	// Fault, when set, is asked before every request (call counts from 1,
+	// every path); a non-nil answer is sent instead of the normal one.
+	Fault func(call int, r *http.Request) *Fault `json:"-"`
+}
+
+// Fault is an injected answer: an HTTP status with the documented error
+// envelope, and a Retry-After header when RetryAfter is set.
+type Fault struct {
+	Status     int
+	Code       int
+	Msg        string
+	RetryAfter string
+}
+
+// AnalysisQuery is one POST /analysis the mock answered.
+type AnalysisQuery struct {
+	Tool        string
+	SourceType  string
+	StartOffset int
+	EndOffset   int
+	Returned    int
+	Total       int
+	// Filters by name: the raw JSON value.
+	Filters map[string]string
 }
 
 // repo is a repository definition.
@@ -143,6 +193,7 @@ type scanDef struct {
 	repo             int
 	maxScanTime      string
 	schedule         string
+	zone             string
 }
 
 type scanResult struct {
@@ -167,6 +218,9 @@ type Server struct {
 	scans   map[string]*scanDef
 	results map[string]*scanResult
 	next    int
+	calls   int
+	queries []AnalysisQuery
+	zones   map[string]string // scan definition name -> zone id, kept after deletion
 	// Log, when set, receives one line per request (method, path, status).
 	Log func(string)
 }
@@ -183,7 +237,8 @@ func New(o Options) *Server {
 		o.LicenseStatus = "Valid"
 	}
 	s := &Server{o: o, hosts: map[string]*Host{}, repos: map[int]*repo{}, data: map[int]map[string]bool{},
-		scans: map[string]*scanDef{}, results: map[string]*scanResult{}, files: map[string][]byte{}, next: 100}
+		scans: map[string]*scanDef{}, results: map[string]*scanResult{}, files: map[string][]byte{}, next: 100,
+		zones: map[string]string{}}
 	for i := range o.Hosts {
 		h := o.Hosts[i]
 		if a, err := netip.ParseAddr(h.IP); err == nil {
@@ -206,8 +261,46 @@ func New(o Options) *Server {
 		}
 		s.repos[r.ID] = rp
 		s.data[r.ID] = map[string]bool{}
+		for _, ip := range o.Seed[r.ID] {
+			if a, err := netip.ParseAddr(ip); err == nil {
+				s.data[r.ID][a.String()] = true
+			}
+		}
 	}
 	return s
+}
+
+func (s *Server) now() time.Time {
+	if s.o.Now != nil {
+		return s.o.Now()
+	}
+	return time.Now()
+}
+
+// Calls is the number of requests served, faults included.
+func (s *Server) Calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// AnalysisQueries are the analysis queries answered, in order.
+func (s *Server) AnalysisQueries() []AnalysisQuery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.queries)
+}
+
+// ScanZones are the zone ids scan definitions were created with, by name
+// ("" when the definition named none), deleted definitions included.
+func (s *Server) ScanZones() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]string{}
+	for k, v := range s.zones {
+		out[k] = v
+	}
+	return out
 }
 
 // ActiveIPs is the licence count: unique addresses, across repositories,
@@ -271,6 +364,19 @@ const (
 )
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+	if s.o.Fault != nil {
+		if f := s.o.Fault(call, r); f != nil {
+			if f.RetryAfter != "" {
+				w.Header().Set("Retry-After", f.RetryAfter)
+			}
+			writeError(w, f.Status, f.Code, f.Msg)
+			return
+		}
+	}
 	key := r.Header.Get("x-apikey")
 	admin := s.o.AdminAccessKey != "" && key == fmt.Sprintf("accesskey=%s; secretkey=%s;", s.o.AdminAccessKey, s.o.AdminSecretKey)
 	if !admin && key != fmt.Sprintf("accesskey=%s; secretkey=%s;", s.o.AccessKey, s.o.SecretKey) {
@@ -613,6 +719,9 @@ func (s *Server) createScan(w http.ResponseWriter, r *http.Request) {
 		Schedule    struct {
 			Type string `json:"type"`
 		} `json:"schedule"`
+		Zone struct {
+			ID string `json:"id"`
+		} `json:"zone"`
 	}
 	b, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if json.Unmarshal(b, &body) != nil || body.Name == "" || body.Type != "policy" {
@@ -644,8 +753,9 @@ func (s *Server) createScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &scanDef{id: s.id(), name: body.Name, ipList: body.IPList, repo: repo, maxScanTime: body.MaxScanTime,
-		schedule: body.Schedule.Type}
+		schedule: body.Schedule.Type, zone: body.Zone.ID}
 	s.scans[d.id] = d
+	s.zones[d.name] = d.zone
 	writeOK(w, map[string]any{"id": d.id, "name": d.name})
 }
 
@@ -832,7 +942,7 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 				repoOf[ip] = res.repo
 			}
 		}
-	case "cumulative":
+	case "cumulative", "patched":
 		allowed := s.repoFilter(q)
 		for _, rep := range s.repoList() {
 			if allowed != nil && !allowed[rep.ID] {
@@ -846,13 +956,16 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		slices.Sort(ips)
-	case "patched":
 	default:
 		writeError(w, 400, 146, "Invalid sourceType")
 		return
 	}
 	sev := s.severityFilter(q)
 	ipf := s.ipFilter(q)
+	now := s.now()
+	seenWin, seenOK := s.window(q, "lastSeen", now)
+	mitWin, mitOK := s.window(q, "lastMitigated", now)
+	patched := q.DataSource == "patched"
 	var rows []map[string]any
 	for _, ip := range ips {
 		if ipf != nil && !ipf[ip] {
@@ -861,10 +974,24 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 		h := s.hosts[ip]
 		switch q.Query.Tool {
 		case "sumip":
-			rows = append(rows, s.hostRow(h, repoOf[ip]))
+			if seenOK && !seenWin(s.at(h.LastSeen, now)) {
+				continue
+			}
+			row := s.hostRow(h, repoOf[ip])
+			row["lastSeen"] = strconv.FormatInt(s.at(h.LastSeen, now), 10)
+			rows = append(rows, row)
 		case "vulndetails":
 			for _, v := range append([]Vuln{{PluginID: "19506", Name: "Nessus Scan Information", Family: "Settings"}}, h.Vulns...) {
 				if sev != nil && !sev[v.Severity] {
+					continue
+				}
+				if v.Mitigated != patched {
+					continue
+				}
+				if seenOK && !seenWin(s.at(v.LastSeen, now)) {
+					continue
+				}
+				if mitOK && (v.LastMitigated == 0 || !mitWin(v.LastMitigated)) {
 					continue
 				}
 				row := s.hostRow(h, repoOf[ip])
@@ -876,8 +1003,13 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 				if v.CVSSV3 > 0 {
 					row["cvssV3BaseScore"] = strconv.FormatFloat(v.CVSSV3, 'f', 1, 64)
 				}
-				now := strconv.FormatInt(time.Now().Unix(), 10)
-				row["firstSeen"], row["lastSeen"] = now, now
+				row["firstSeen"] = strconv.FormatInt(s.at(v.FirstSeen, now), 10)
+				row["lastSeen"] = strconv.FormatInt(s.at(v.LastSeen, now), 10)
+				row["hasBeenMitigated"], row["lastMitigated"] = "0", "0"
+				if v.Mitigated {
+					row["hasBeenMitigated"] = "1"
+					row["lastMitigated"] = strconv.FormatInt(v.LastMitigated, 10)
+				}
 				rows = append(rows, row)
 			}
 		default:
@@ -892,10 +1024,19 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 	if start > end {
 		start = end
 	}
+	if s.o.MaxPageSize > 0 && end-start > s.o.MaxPageSize {
+		end = start + s.o.MaxPageSize
+	}
 	page := rows[start:end]
 	if page == nil {
 		page = []map[string]any{}
 	}
+	rec := AnalysisQuery{Tool: q.Query.Tool, SourceType: q.DataSource, StartOffset: q.Query.StartOffset,
+		EndOffset: q.Query.EndOffset, Returned: len(page), Total: len(rows), Filters: map[string]string{}}
+	for _, f := range q.Query.Filters {
+		rec.Filters[f.FilterName] = string(f.Value)
+	}
+	s.queries = append(s.queries, rec)
 	writeOK(w, map[string]any{"totalRecords": strconv.Itoa(len(rows)), "returnedRecords": strconv.Itoa(len(page)),
 		"startOffset": strconv.Itoa(start), "endOffset": strconv.Itoa(end), "results": page})
 }
@@ -948,6 +1089,39 @@ func (s *Server) ipFilter(q analysisBody) map[string]bool {
 		return out
 	}
 	return nil
+}
+
+// at is a row timestamp: ts, or now when ts is 0.
+func (s *Server) at(ts int64, now time.Time) int64 {
+	if ts == 0 {
+		return now.Unix()
+	}
+	return ts
+}
+
+// window reads a "<from>:<to>" days-ago filter (lastSeen, lastMitigated):
+// a timestamp matches when it is at most <to> and at least <from> days old.
+// A filter it cannot read is ignored, as the product may.
+func (s *Server) window(q analysisBody, name string, now time.Time) (func(ts int64) bool, bool) {
+	for _, f := range q.Query.Filters {
+		if f.FilterName != name {
+			continue
+		}
+		var v string
+		if json.Unmarshal(f.Value, &v) != nil {
+			return nil, false
+		}
+		a, b, ok := strings.Cut(v, ":")
+		from, err1 := strconv.Atoi(a)
+		to, err2 := strconv.Atoi(b)
+		if !ok || err1 != nil || err2 != nil || from < 0 || to < from {
+			return nil, false
+		}
+		newest := now.Add(-time.Duration(from) * 24 * time.Hour).Unix()
+		oldest := now.Add(-time.Duration(to) * 24 * time.Hour).Unix()
+		return func(ts int64) bool { return ts >= oldest && ts <= newest }, true
+	}
+	return nil, false
 }
 
 // ScanDefinitions are the names of the scan definitions that exist.
