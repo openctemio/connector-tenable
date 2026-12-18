@@ -1,3 +1,0 @@
-### Added
-
-- The Tenable.sc mock (`internal/tenablesc/scmock`, `cmd/tenablesc-mock`) serves the mitigated (patched) database, the `lastSeen` and `lastMitigated` windows, timestamps in Unix seconds, seeded repository data and a server-side page cap, and can inject faults (HTTP 401, 429 with `Retry-After`, 5xx) by request number. A use-case suite runs the connector against it: connect, full and incremental sync over three or more pages, mitigated results, repository scoping, scan-now with a scan zone, rejected or revoked keys, TLS verification, rate limiting and an oversized result. Its reports are kept as `testdata/tenablesc/usecase_reports.json` for the platform's integration test.

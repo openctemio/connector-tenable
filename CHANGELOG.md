@@ -16,6 +16,44 @@ Unreleased changes are kept one file per change in
 
 ## [Unreleased]
 
+## [v0.3.0] — 2026-12-18
+
+### Security: Go 1.27.4
+
+- Built and tested with Go 1.27.4 (go.mod, CI, builder image), which fixes GO-2026-6859 (net/http).
+
+### Security: Go 1.27.5 and golang.org/x/net 0.64.0
+
+- Built and tested with Go 1.27.5 (go.mod, CI, builder image) and golang.org/x/net 0.64.0, which fix GO-2026-7051 and GO-2026-7052 (HTTP/2).
+
+### Security: rotation never deletes data before a verified replacement exists
+
+- Recycle now uses two rotation repositories (`recycle.repository_names`, two names with the `openctem-` prefix). It reads the current one's definition from `typeFields` and `organizations[].groupAssign`, creates the other as a `universal` repository (6.8 allows only mobile or universal for new Local repositories), reads it back and checks the data format, IP range, lifetimes, group access, that the range covers the batch and that the scanning user can see it, and only then deletes the old one. Any failure stops the batch and deletes nothing. Before, a recycle on 6.8 or later could delete the repository and then fail to recreate it, and the recreated repository lost its IP range, lifetimes and group access.
+- Upgrade: replace `recycle.repository_name` with `recycle.repository_names: [<existing name>, <second name>]`; the single-name form is refused at start.
+- Every sync query names one repository in the documented filter form, and rows of any other repository are dropped and counted (`skipped.other_repository`), because Tenable.sc does not validate filter operators.
+
+### Added
+
+- The Tenable.sc mock (`internal/tenablesc/scmock`, `cmd/tenablesc-mock`) serves the mitigated (patched) database, the `lastSeen` and `lastMitigated` windows, timestamps in Unix seconds, seeded repository data and a server-side page cap, and can inject faults (HTTP 401, 429 with `Retry-After`, 5xx) by request number. A use-case suite runs the connector against it: connect, full and incremental sync over three or more pages, mitigated results, repository scoping, scan-now with a scan zone, rejected or revoked keys, TLS verification, rate limiting and an oversized result. Its reports are kept as `testdata/tenablesc/usecase_reports.json` for the platform's integration test.
+
+### Added: managed mode, for the connector the platform runs itself
+
+- `TENABLE_SC_MANAGED=1` lets the connector take jobs that name an organization's Tenable.sc endpoint (URL, optional CA, allowed operations, repositories and scan objects) in the signed payload, with the API keys delivered only as the job's sealed `connector_key` secret for that one task. Nothing is stored on the connector. `TENABLE_SC_DENY_RANGES` lists the installation's own address ranges: an endpoint inside them is refused before any connection. Rotation (recycle, purge) is refused in managed mode. A connector run with a config file refuses such jobs unless managed mode is on.
+- Needs an OpenCTEM release that offers "This platform" for Tenable.sc integrations.
+- A managed connector with no identity yet starts without an earlier pairing hold: its installer registers the enrollment token only once the installation has its organization, so a restart after that enrolls at once instead of waiting out the hold.
+
+### Added: purge rotation mode (Beta, unverified)
+
+- Operation `purge` with a `purge.repository_name` block: a batch may first remove the previous batch's addresses from that rotation repository by importing an empty `.nessus` whose `TARGET` lists exactly the hosts the previous batch imported, then confirms with an analysis query and the licence count that they are gone (`purge_unverified` otherwise). Refused for agent repositories and for hosts outside the previous batch. Needs no administrator key.
+
+### Fixed
+
+- An import `Blocked` by the licence fails with `IMPORT_BLOCKED` and `scan_result_id=<id>`; a later batch with `reimport_scan_result_id` imports that result again (`POST /rest/scanResult/{id}/import`) once the licence guard sees capacity.
+- The licence guard refuses unless the licence status is `Valid` (Exceeded, Locked and Expired are refused with the status). On 6.9 and later it reads `/rest/v1/license` and falls back to `/rest/status`; results report `license_status` and `license_source`.
+- `maxScanTime` is sent in whole hours (rounded up, at least 1), as the user guide names the setting; the connector's own stop still bounds the run. Rollover scans Tenable.sc creates at its maximum duration are deleted.
+- HTTP 400 answers for rejected API keys or missing permissions are reported as rejected keys or forbidden (and stop a sync); a key database error is resubmitted.
+- The mock (`scmock`) follows the documented shapes: `typeFields`, administrator-only `organizations`, the 6.8 create restriction, HTTP 400 for key and permission problems, `/rest/v1/license`, blocked re-import, purge import and rollover scans.
+
 ## [v0.2.0] — 2026-11-03
 
 ### Security: Go 1.27.3
