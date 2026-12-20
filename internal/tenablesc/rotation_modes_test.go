@@ -258,10 +258,12 @@ func TestPurge_Refusals(t *testing.T) {
 	})
 }
 
-func TestPurge_UnverifiedWhenTheLicenceDoesNotDrop(t *testing.T) {
+func TestPurge_AddressesGoneIsSuccessWhenTheCountStays(t *testing.T) {
 	mock, e := purgeEstate(t, 10, nil)
 	// Another team holds the same addresses: removing them from the
-	// rotation repository frees no licence.
+	// rotation repository frees no licence. The purge still succeeded (the
+	// addresses left the rotation repository); the licence guard decides
+	// whether the next batch fits.
 	other := mockPayload("0", "10.30.0.0/30")
 	other["repository_id"] = 7
 	if _, err := run(t, e, "cmd-other", other); err != nil {
@@ -270,12 +272,12 @@ func TestPurge_UnverifiedWhenTheLicenceDoesNotDrop(t *testing.T) {
 	if _, err := run(t, e, "cmd-p1", purgePayload("1", "", nil, "10.30.0.0/30")); err != nil {
 		t.Fatal(err)
 	}
-	_, err := run(t, e, "cmd-p2", purgePayload("2", "cmd-p1", []string{"10.30.0.0/30"}, "10.30.1.0/30"))
-	if !errors.Is(err, ErrPurgeUnverified) || !strings.Contains(err.Error(), "purge_unverified") {
-		t.Fatalf("err %v", err)
+	md, err := run(t, e, "cmd-p2", purgePayload("2", "cmd-p1", []string{"10.30.0.0/30"}, "10.30.1.0/30"))
+	if err != nil {
+		t.Fatalf("no false pause: %v", err)
 	}
-	if mock.RepositoryHolds(5, "10.30.1.1") {
-		t.Fatal("scanned after an unverified purge")
+	if mock.RepositoryHolds(5, "10.30.0.1") || !mock.RepositoryHolds(5, "10.30.1.1") || md["licence_count_pending"] != true { //nolint:misspell // wire key
+		t.Fatalf("metadata %v", md)
 	}
 }
 

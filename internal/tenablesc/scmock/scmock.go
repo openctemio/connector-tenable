@@ -32,6 +32,13 @@
 //   - an uploaded .nessus with no host results, imported into a non-agent
 //     repository, removes the addresses of its TARGET preference at once
 //     (Tenable knowledge base, "Remove IPs from repositories");
+//     With PurgeAsFixed the removed addresses' open results move to the
+//     repository's patched database instead (marked mitigated at the
+//     import), the other reading of that procedure, so a caller can prove
+//     it never takes such rows as fixes; with LicenceRefreshReads the
+//     licence count reported after such an import stays at the old value
+//     for that many reads (-1: until a repository is deleted), as when
+//     Tenable.sc refreshes the count later;
 //   - analysis filters it cannot read are ignored (the API reference says
 //     filter operators are not validated), so a caller must check rows;
 //   - the cumulative database holds the open results of the repositories'
@@ -144,6 +151,14 @@ type Options struct {
 	// MaxTimeReached makes every scan reach its maximum duration: it ends
 	// Partial and Tenable.sc creates a rollover scan for the rest.
 	MaxTimeReached bool
+	// PurgeAsFixed: an empty-result import moves the removed addresses'
+	// open results to the repository's patched database (mitigated at the
+	// import) instead of deleting them.
+	PurgeAsFixed bool `json:"purge_as_fixed,omitempty"`
+	// LicenceRefreshReads: after an empty-result import the reported
+	// licence count (status and v1/license) keeps its old value for this
+	// many reads; -1 keeps it until a repository is deleted.
+	LicenceRefreshReads int `json:"licence_refresh_reads,omitempty"` //nolint:misspell // mock option
 	// Seed lists, per repository id, the addresses whose data the
 	// repository already holds (earlier scans), so a sync reads them.
 	Seed map[int][]string `json:"seed,omitempty"`
@@ -221,6 +236,12 @@ type Server struct {
 	calls   int
 	queries []AnalysisQuery
 	zones   map[string]string // scan definition name -> zone id, kept after deletion
+	// fixed: repository -> address -> when an empty-result import moved its
+	// open results to the patched database (PurgeAsFixed).
+	fixed map[int]map[string]int64
+	// staleActive is the licence count reported while staleReads > 0 (or
+	// < 0: until a repository is deleted), after an empty-result import.
+	staleActive, staleReads int
 	// Log, when set, receives one line per request (method, path, status).
 	Log func(string)
 }
@@ -238,7 +259,7 @@ func New(o Options) *Server {
 	}
 	s := &Server{o: o, hosts: map[string]*Host{}, repos: map[int]*repo{}, data: map[int]map[string]bool{},
 		scans: map[string]*scanDef{}, results: map[string]*scanResult{}, files: map[string][]byte{}, next: 100,
-		zones: map[string]string{}}
+		zones: map[string]string{}, fixed: map[int]map[string]int64{}}
 	for i := range o.Hosts {
 		h := o.Hosts[i]
 		if a, err := netip.ParseAddr(h.IP); err == nil {
@@ -401,10 +422,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, map[string]any{"version": s.o.Version, "buildID": "mock"})
 	case p == "/status" && r.Method == http.MethodGet:
 		writeOK(w, map[string]any{"licenseStatus": s.o.LicenseStatus, "licensedIPs": strconv.Itoa(s.o.LicensedIPs),
-			"activeIPs": strconv.Itoa(s.activeLocked(nil))})
+			"activeIPs": strconv.Itoa(s.reportedActive())})
 	case p == "/v1/license" && r.Method == http.MethodGet && versionAtLeast(s.o.Version, 6, 9):
 		writeOK(w, map[string]any{"status": s.o.LicenseStatus, "type": "SC", "blades": map[string]any{"sc": map[string]any{
-			"enabled": true, "limit": strconv.Itoa(s.o.LicensedIPs), "used": s.activeLocked(nil), "status": s.o.LicenseStatus}}})
+			"enabled": true, "limit": strconv.Itoa(s.o.LicensedIPs), "used": s.reportedActive(), "status": s.o.LicenseStatus}}})
 	case p == "/repository" && r.Method == http.MethodGet:
 		list := make([]map[string]any, 0, len(s.repos))
 		for _, rep := range s.repoList() {
@@ -431,6 +452,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.repos, id)
 		delete(s.data, id)
+		delete(s.fixed, id)
+		s.staleReads = 0 // deleting a repository updates the count at once
 		writeOK(w, "")
 	case p == "/file/upload" && r.Method == http.MethodPost:
 		s.upload(w, r)
@@ -614,15 +637,38 @@ func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, "")
 		return
 	}
+	before := s.activeLocked(nil)
 	for _, pr := range nf.Prefs {
 		if pr.Name != "TARGET" {
 			continue
 		}
 		for _, ip := range s.expandAll(pr.Value) {
+			if s.o.PurgeAsFixed && s.data[id][ip] {
+				if s.fixed[id] == nil {
+					s.fixed[id] = map[string]int64{}
+				}
+				s.fixed[id][ip] = s.now().Unix()
+			}
 			delete(s.data[id], ip)
 		}
 	}
+	if s.o.LicenceRefreshReads != 0 && s.staleReads == 0 {
+		s.staleActive, s.staleReads = before, s.o.LicenceRefreshReads
+	}
 	writeOK(w, "")
+}
+
+// reportedActive is the licence count the API reports: the real one, or
+// the old one while a refresh is pending (LicenceRefreshReads).
+func (s *Server) reportedActive() int {
+	switch {
+	case s.staleReads > 0:
+		s.staleReads--
+		return s.staleActive
+	case s.staleReads < 0:
+		return s.staleActive
+	}
+	return s.activeLocked(nil)
 }
 
 // expandAll is every address with data or a host in an ipList (addresses
@@ -929,6 +975,7 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 	}
 	var ips []string
 	repoOf := map[string]int{}
+	fixedAt := map[string]int64{} // addresses whose open results show as fixed (PurgeAsFixed)
 	switch q.DataSource {
 	case "individual":
 		res, ok := s.results[q.ScanID]
@@ -952,6 +999,16 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 				if _, dup := repoOf[ip]; !dup {
 					ips = append(ips, ip)
 					repoOf[ip] = rep.ID
+				}
+			}
+			if q.DataSource != "patched" {
+				continue
+			}
+			for ip, at := range s.fixed[rep.ID] {
+				if _, dup := repoOf[ip]; !dup && s.hosts[ip] != nil {
+					ips = append(ips, ip)
+					repoOf[ip] = rep.ID
+					fixedAt[ip] = at
 				}
 			}
 		}
@@ -981,7 +1038,20 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 			row["lastSeen"] = strconv.FormatInt(s.at(h.LastSeen, now), 10)
 			rows = append(rows, row)
 		case "vulndetails":
-			for _, v := range append([]Vuln{{PluginID: "19506", Name: "Nessus Scan Information", Family: "Settings"}}, h.Vulns...) {
+			vulns := append([]Vuln{{PluginID: "19506", Name: "Nessus Scan Information", Family: "Settings"}}, h.Vulns...)
+			if at, ok := fixedAt[ip]; ok {
+				// Removed by an empty-result import: every open result
+				// shows as mitigated at the import.
+				moved := make([]Vuln, 0, len(vulns))
+				for _, v := range vulns {
+					if !v.Mitigated {
+						v.Mitigated, v.LastMitigated = true, at
+						moved = append(moved, v)
+					}
+				}
+				vulns = moved
+			}
+			for _, v := range vulns {
 				if sev != nil && !sev[v.Severity] {
 					continue
 				}

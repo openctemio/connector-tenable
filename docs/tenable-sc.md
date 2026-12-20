@@ -236,11 +236,28 @@ allow it). The connector supports it with:
   the empty file with exactly those addresses (each one an IP address,
   checked and XML-escaped), uploads it (`POST /rest/file/upload`) and imports
   it (`POST /rest/scanResult/import`) into the rotation repository. It then
-  checks with an analysis query that the addresses are gone and that the
-  licence count dropped; otherwise the command fails with
-  `purge_unverified` and OpenCTEM stalls rotation instead of over-using the
-  licence. The API documents no import field for "remove vulnerabilities
-  from hosts that do not reply", so none is sent. No administrator key.
+  checks with an analysis query that the addresses are gone; otherwise the
+  command fails with `purge_unverified` and OpenCTEM pauses rotation. The
+  licence count is read and recorded (`licence_count_pending: true` when it
+  had not dropped yet) but not required to drop at once: Tenable.sc may
+  refresh it later, and the licence guard that follows refuses the next
+  batch (`LICENCE_CAPACITY`, retried later) until the capacity is really
+  free, so the licence is never exceeded. The result reports the removal
+  (`purged_addresses`, `purged_repository_name`, `purged_repository_id`;
+  never the addresses) and the rotation repository
+  (`rotation_repository_id`, `rotation_repository_name`); a batch that fails
+  after its purge says so in its error, so OpenCTEM audits every removal.
+  The API documents no import field for "remove vulnerabilities from hosts
+  that do not reply", so none is sent. No administrator key.
+
+  `connector_sync` never reports mitigated ("fixed") results from the purge
+  or recycle repositories: after a purge Tenable.sc may list the removed
+  hosts' vulnerabilities as fixed, which says nothing about the hosts. Their
+  findings close only when a later batch scans the host and no longer
+  finds the vulnerability. When the rotation repositories cannot be read,
+  the sync reports no mitigated result at all and says so in `warnings`.
+  Every finding carries `tenable_repository_id`, so OpenCTEM can apply the
+  same rule.
 - *Recycle (opt-in, unverified).* Tenable.sc has no API that removes chosen
   hosts from a repository, but deleting a repository removes its data. Add
   `recycle` to `allow.operations` and a `recycle` block with **two** names:
@@ -283,7 +300,10 @@ counted by unique addresses holding a non-discovery plugin, repositories in
 the documented shape (`typeFields`, `organizations[].groupAssign` for an
 administrator, the 6.8 create restriction), HTTP 400 for rejected keys and
 missing permissions, `/rest/v1/license` from 6.9, the purge import of an
-empty `.nessus`, rollover scans at the maximum duration, and an optional mode
+empty `.nessus` (with `purge_as_fixed`, the removed results move to the
+patched database instead; with `licence_refresh_reads`, the reported licence
+count stays at its old value for that many reads, -1 until a repository is
+deleted), rollover scans at the maximum duration, and an optional mode
 where every scan ends `Partial` with half its addresses scanned. It is for scratch
 end-to-end runs only and is not in the connector image.
 

@@ -230,8 +230,12 @@ type syncCounts struct {
 	hosts, open, mitigated, plugins, reports int
 	skippedNoAsset, skippedBadRow            int
 	skippedOtherRepository                   int
-	pluginErrors, pluginsSkipped             int
-	ipCollisions                             int
+	// skippedRotation counts the rotation repositories whose mitigated
+	// results were not queried, skippedRotationRows the mitigated rows
+	// from one that were dropped anyway.
+	skippedRotation, skippedRotationRows int
+	pluginErrors, pluginsSkipped         int
+	ipCollisions                         int
 }
 
 type syncRun struct {
@@ -255,6 +259,11 @@ type syncRun struct {
 	// assessed, when set (a scan pull), collects every host the scan
 	// result lists, findings or not.
 	assessed *assessedHosts
+
+	// Licence rotation repositories (mitigatedQueries): their mitigated
+	// rows are never reported.
+	rotationRepoIDs, rotationRepoNames map[string]bool
+	rotationUnknown                    bool
 
 	newestSeen, newestMitigated time.Time
 	counts                      syncCounts
@@ -284,7 +293,11 @@ func (r *syncRun) execute() error {
 		}
 	}
 	if r.job.include[IncludeMitigated] {
-		if err := r.queries(r.vulnQueries("patched"), stateMitigated); err != nil {
+		qs, err := r.mitigatedQueries()
+		if err != nil {
+			return err
+		}
+		if err := r.queries(qs, stateMitigated); err != nil {
 			return err
 		}
 	}
@@ -365,6 +378,73 @@ func (r *syncRun) baseFilters(repo int, withSeverity bool) []Filter {
 		f = append(f, r.severityFilter())
 	}
 	return f
+}
+
+// rotationNames are the repositories this instance's licence rotation
+// empties between batches (purge and recycle).
+func (r *syncRun) rotationNames() []string {
+	var names []string
+	if p := r.job.inst.Purge; p != nil && p.RepositoryName != "" {
+		names = append(names, p.RepositoryName)
+	}
+	if rc := r.job.inst.Recycle; rc != nil {
+		for _, n := range rc.RepositoryNames {
+			if n != "" {
+				names = append(names, n)
+			}
+		}
+	}
+	return names
+}
+
+// mitigatedQueries are the patched-database queries, without the licence
+// rotation repositories: a purge removes a batch's hosts from the rotation
+// repository, and Tenable.sc may then list their vulnerabilities as fixed,
+// which says nothing about the hosts. Such rows are never reported (a
+// rotated-out host's findings close only when a later batch scans it and
+// no longer finds them). When the rotation repositories cannot be read,
+// no mitigated row is reported at all (fail closed).
+func (r *syncRun) mitigatedQueries() ([]repoQuery, error) {
+	qs := r.vulnQueries("patched")
+	names := r.rotationNames()
+	if len(names) == 0 {
+		return qs, nil
+	}
+	r.rotationRepoNames = map[string]bool{}
+	for _, n := range names {
+		r.rotationRepoNames[n] = true
+	}
+	found, err := r.client.RepositoriesNamed(r.ctx, names...)
+	if err != nil {
+		if errors.Is(err, ErrCredentialsRejected) || r.ctx.Err() != nil {
+			return nil, err
+		}
+		r.e.logf("tenable.sc %s: rotation repositories unavailable, no mitigated results are reported: %v", r.job.inst.Name, err)
+		r.rotationUnknown = true
+		return nil, nil
+	}
+	r.rotationRepoIDs = map[string]bool{}
+	for i := range found {
+		r.rotationRepoIDs[found[i].id()] = true
+	}
+	kept := qs[:0:0]
+	for _, q := range qs {
+		if r.rotationRepoIDs[q.repo] {
+			r.counts.skippedRotation++
+			continue
+		}
+		kept = append(kept, q)
+	}
+	return kept, nil
+}
+
+// fromRotation reports whether a row comes from a licence rotation
+// repository (by id, or by name when the id is not known).
+func (r *syncRun) fromRotation(row *vulnRow) bool {
+	if r.rotationRepoIDs[numericID(string(row.Repository.ID))] {
+		return true
+	}
+	return r.rotationRepoNames[row.Repository.Name]
 }
 
 // rowAllowed is the defence in depth behind the repository filter: the API
@@ -503,6 +583,10 @@ func (r *syncRun) query(q repoQuery, state string) error {
 			}
 			if sanitizeIdentifier(string(row.PluginID)) == "" {
 				r.counts.skippedBadRow++
+				continue
+			}
+			if state == stateMitigated && r.fromRotation(row) {
+				r.counts.skippedRotationRows++
 				continue
 			}
 			if state == stateOpen {
@@ -773,11 +857,13 @@ func (r *syncRun) metadata(dur time.Duration) map[string]any {
 			"records":   r.records,
 		},
 		"skipped": map[string]int{
-			"no_asset":         r.counts.skippedNoAsset,
-			"bad_row":          r.counts.skippedBadRow,
-			"other_repository": r.counts.skippedOtherRepository,
-			"plugin_errors":    r.counts.pluginErrors,
-			"plugins_skipped":  r.counts.pluginsSkipped,
+			"no_asset":                        r.counts.skippedNoAsset,
+			"bad_row":                         r.counts.skippedBadRow,
+			"other_repository":                r.counts.skippedOtherRepository,
+			"rotation_mitigated_repositories": r.counts.skippedRotation,
+			"rotation_mitigated_rows":         r.counts.skippedRotationRows,
+			"plugin_errors":                   r.counts.pluginErrors,
+			"plugins_skipped":                 r.counts.pluginsSkipped,
 		},
 		// Flat counters the platform reads to update the integration.
 		"hosts":         r.counts.hosts,
@@ -800,6 +886,9 @@ func (r *syncRun) metadata(dur time.Duration) map[string]any {
 	}
 	if r.catalog != nil {
 		md["catalog"] = r.catalog
+	}
+	if r.rotationUnknown {
+		md["warnings"] = []string{"the licence rotation repositories could not be read, so no mitigated results were reported"}
 	}
 	if len(r.catalogWarnings) > 0 {
 		md["catalog_warnings"] = r.catalogWarnings

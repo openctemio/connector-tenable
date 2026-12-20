@@ -358,6 +358,9 @@ func (m *mapper) finding(r *vulnRow, h hostKey, state string) (ctis.Finding, row
 	}
 	setStr(props, "tenable_xrefs", sanitizeText(xrefs, capShort))
 	setStr(props, "tenable_bid", sanitizeText(r.BID, capShort))
+	// The repository the row came from: the platform never lets a "fixed"
+	// row from a licence rotation repository close a finding.
+	setStr(props, "tenable_repository_id", sanitizeIdentifier(string(r.Repository.ID)))
 	if len(props) > 0 {
 		f.Properties = props
 	}

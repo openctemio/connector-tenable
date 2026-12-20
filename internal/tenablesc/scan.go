@@ -205,6 +205,12 @@ func (e *ScanExecutor) Execute(ctx context.Context, cmd *core.Command) (*core.Co
 	core.ProgressFrom(ctx).SetTargets(job.payloadTargets())
 	md, err := run.execute()
 	if err != nil {
+		if run.purged > 0 {
+			// The removal happened before the batch failed: say so, so the
+			// platform audits it (count and repository, never addresses).
+			return nil, fmt.Errorf("tenable.sc scan on %q: %w (after purging %d address(es) of the previous batch from %q)",
+				job.inst.Name, err, run.purged, run.purgedRepo)
+		}
 		return nil, fmt.Errorf("tenable.sc scan on %q: %w", job.inst.Name, err)
 	}
 	dur := e.clock().Sub(start)
@@ -495,8 +501,14 @@ type scanRun struct {
 	// recycledFrom is the rotation repository id deleted before this
 	// batch ("" when none was recycled).
 	recycledFrom string
-	// purged is how many addresses of the previous batch were purged.
-	purged int
+	// purged is how many addresses of the previous batch were purged, from
+	// which repository; licenceLag: the licence count had not dropped yet
+	// when it was read after the purge.
+	purged                   int
+	purgedRepo, purgedRepoID string
+	licenceLag               bool
+	// rotationRepo is the rotation repository the batch scans into.
+	rotationRepo *repositoryDef
 	// reimported: this run imported a Blocked result again.
 	reimported bool
 	// rollovers is how many rollover scans Tenable.sc created for this
@@ -745,6 +757,7 @@ func (r *scanRun) repositories() ([]string, func() (string, error), error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		r.rotationRepo = repo
 		return []string{repo.id()}, func() (string, error) {
 			if r.job.purge != nil {
 				if err := r.purgePrevious(repo); err != nil {
@@ -976,6 +989,15 @@ func (r *scanRun) metadata() map[string]any {
 	}
 	if r.purged > 0 {
 		md["purged_addresses"] = r.purged
+		md["purged_repository_name"] = r.purgedRepo
+		md["purged_repository_id"] = r.purgedRepoID
+		if r.licenceLag {
+			md["licence_count_pending"] = true //nolint:misspell // the connector's published wire spelling
+		}
+	}
+	if r.rotationRepo != nil {
+		md["rotation_repository_id"] = r.rotationRepo.id()
+		md["rotation_repository_name"] = r.rotationRepo.Name
 	}
 	if r.reimported {
 		md["reimported"] = true
