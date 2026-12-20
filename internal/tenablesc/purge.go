@@ -19,9 +19,12 @@ package tenablesc
 //     the platform sent, or the repository is an agent repository;
 //  3. build the empty .nessus with exactly those addresses as TARGET,
 //     upload it and import it into the rotation repository;
-//  4. check that the addresses are gone from the repository and that the
-//     licence count dropped; otherwise fail with purge_unverified, so the
-//     platform stalls rotation rather than over-using the licence.
+//  4. check that the addresses are gone from the repository; otherwise
+//     fail with purge_unverified, so the platform pauses rotation. The
+//     licence count is read and recorded, not required to drop at once:
+//     Tenable.sc may refresh it later, and the licence guard that follows
+//     refuses the next batch (LICENCE_CAPACITY, retried later) until the
+//     capacity is really free, so the licence is never exceeded.
 //
 // It needs only the organization user's upload and import rights.
 
@@ -46,7 +49,7 @@ import (
 const PurgeUnverifiedCode = "purge_unverified"
 
 // ErrPurgeUnverified: the purge file was imported but the addresses are
-// still in the repository or the licence count did not drop.
+// still in the repository.
 var ErrPurgeUnverified = errors.New(PurgeUnverifiedCode + ": the purge of the previous batch could not be confirmed")
 
 // Purge limits.
@@ -190,19 +193,24 @@ func (r *scanRun) purgePrevious(repo *repositoryDef) error {
 	r.license = nil
 	for i := 0; ; i++ {
 		left, err := r.repoHosts(repoID, present)
-		var after License
-		if err == nil {
-			after, err = r.client.LicenseState(r.ctx, r.version)
-		}
-		if err == nil && len(left) == 0 && after.ActiveIPs < before.ActiveIPs {
-			r.purged = len(present)
+		if err == nil && len(left) == 0 {
+			r.purged, r.purgedRepo, r.purgedRepoID = len(present), repo.Name, repoID
+			after, lerr := r.client.LicenseState(r.ctx, r.version)
+			if lerr != nil {
+				// The addresses are gone; the licence guard reads the
+				// count again before anything is launched.
+				r.e.logf("tenable.sc %s: purged %d address(es) of the previous batch from %q; licence count unavailable: %v",
+					r.job.inst.Name, len(present), repo.Name, lerr)
+				return nil
+			}
 			r.license = &after
+			r.licenceLag = after.ActiveIPs >= before.ActiveIPs
 			r.e.logf("tenable.sc %s: purged %d address(es) of the previous batch from %q (active %d -> %d)",
 				r.job.inst.Name, len(present), repo.Name, before.ActiveIPs, after.ActiveIPs)
 			return nil
 		}
 		if i+1 >= purgeChecks {
-			why := fmt.Sprintf("%d of %d address(es) still in %q, active %d -> %d", len(left), len(present), repo.Name, before.ActiveIPs, after.ActiveIPs)
+			why := fmt.Sprintf("%d of %d address(es) still in %q", len(left), len(present), repo.Name)
 			if err != nil {
 				why = err.Error()
 			}
