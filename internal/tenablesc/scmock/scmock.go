@@ -89,8 +89,10 @@ type Vuln struct {
 	CVE      string  `json:"cve,omitempty"` // comma-separated
 	CVSSV3   float64 `json:"cvss_v3,omitempty"`
 	Synopsis string  `json:"synopsis,omitempty"`
-	Solution string  `json:"solution,omitempty"`
-	Family   string  `json:"family,omitempty"`
+	// Output is the plugin's output text (pluginText).
+	Output   string `json:"output,omitempty"`
+	Solution string `json:"solution,omitempty"`
+	Family   string `json:"family,omitempty"`
 	// Mitigated results are in the patched database only.
 	Mitigated bool `json:"mitigated,omitempty"`
 	// FirstSeen, LastSeen and LastMitigated are Unix seconds; 0 is the
@@ -112,6 +114,48 @@ type Host struct {
 	Vulns []Vuln `json:"vulns,omitempty"`
 	// LastSeen is when the host was last seen, Unix seconds (0: now).
 	LastSeen int64 `json:"last_seen,omitempty"`
+	// UUID is the host id Tenable.sc knows the machine by (hostUUID).
+	UUID string `json:"uuid,omitempty"`
+	// ScanInfo is the output of the host's scan information plugin (19506);
+	// when set its row is as old as the host's LastSeen.
+	ScanInfo string `json:"scan_info,omitempty"`
+}
+
+// PolicyFamily is one plugin family of a policy: State enabled, disabled or
+// mixed (then Plugins are the enabled ones).
+type PolicyFamily struct {
+	Name    string   `json:"name"`
+	State   string   `json:"state"`
+	Plugins []string `json:"plugins,omitempty"`
+}
+
+// PolicyDetail is what GET /policy/{id} answers.
+type PolicyDetail struct {
+	ModifiedTime int64          `json:"modified_time,omitempty"`
+	Families     []PolicyFamily `json:"families,omitempty"`
+}
+
+// ScanDefinition is a scan definition somebody made in Tenable.sc.
+type ScanDefinition struct {
+	Named
+	IPList     string `json:"ip_list,omitempty"`
+	AssetLists []int  `json:"asset_lists,omitempty"`
+	Policy     int    `json:"policy,omitempty"`
+	Repository int    `json:"repository"`
+	Zone       int    `json:"zone,omitempty"`
+	RepeatRule string `json:"repeat_rule,omitempty"`
+}
+
+// AssetList is an asset list: static (DefinedIPs), dnsname
+// (DefinedDNSNames) or dynamic (Rules, resolved per repository; a nil
+// Viewable leaves viewableIPs out of the answer).
+type AssetList struct {
+	Named
+	Type            string         `json:"type"`
+	DefinedIPs      string         `json:"defined_ips,omitempty"`
+	DefinedDNSNames string         `json:"defined_dns_names,omitempty"`
+	Rules           string         `json:"rules,omitempty"`
+	Viewable        map[int]string `json:"viewable,omitempty"`
 }
 
 // Named is an id and a name (repositories, policies, zones).
@@ -132,6 +176,12 @@ type Options struct {
 	Repositories                   []Named
 	Policies                       []Named
 	Zones                          []Named
+	// PolicyDetails, ScanDefinitions, AssetLists and ZoneRanges are what a
+	// user configured (GET /policy/{id}, /scan, /asset/{id}, /zone).
+	PolicyDetails   map[int]PolicyDetail `json:"policy_details,omitempty"`
+	ScanDefinitions []ScanDefinition     `json:"scan_definitions,omitempty"`
+	AssetLists      []AssetList          `json:"asset_lists,omitempty"`
+	ZoneRanges      map[int]string       `json:"zone_ranges,omitempty"`
 	// RunningReads is how many reads of a running scan result pass before
 	// it completes (default 2).
 	RunningReads int
@@ -463,12 +513,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.reimport(w, seg[1])
 	case p == "/policy" && r.Method == http.MethodGet:
 		writeOK(w, map[string]any{"usable": s.namedList(s.o.Policies), "manageable": []any{}})
+	case len(seg) == 2 && seg[0] == "policy" && r.Method == http.MethodGet:
+		s.readPolicy(w, seg[1])
+	case len(seg) == 2 && seg[0] == "asset" && r.Method == http.MethodGet:
+		s.readAssetList(w, seg[1])
 	case p == "/zone" && r.Method == http.MethodGet:
-		writeOK(w, s.namedList(s.o.Zones))
+		list := s.namedList(s.o.Zones)
+		for i, z := range s.o.Zones {
+			list[i]["ipList"] = s.o.ZoneRanges[z.ID]
+		}
+		writeOK(w, list)
 	case p == "/scan" && r.Method == http.MethodGet:
 		var list []map[string]any
 		for _, d := range s.scans {
-			list = append(list, map[string]any{"id": d.id, "name": d.name, "schedule": map[string]any{"type": d.schedule}})
+			list = append(list, map[string]any{"id": d.id, "name": d.name, "schedule": map[string]any{"type": d.schedule},
+				"ipList": d.ipList, "repository": map[string]any{"id": strconv.Itoa(d.repo)}})
+		}
+		for _, d := range s.o.ScanDefinitions {
+			list = append(list, d.wire())
 		}
 		writeOK(w, map[string]any{"usable": list, "manageable": []any{}})
 	case p == "/scan" && r.Method == http.MethodPost:
@@ -501,6 +563,60 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, 404, 404, "Unknown resource")
 	}
+}
+
+func (d ScanDefinition) wire() map[string]any {
+	assets := []map[string]any{}
+	for _, id := range d.AssetLists {
+		assets = append(assets, map[string]any{"id": strconv.Itoa(id), "name": "List " + strconv.Itoa(id)})
+	}
+	ref := func(id int) map[string]any { return map[string]any{"id": strconv.Itoa(id)} }
+	return map[string]any{"id": strconv.Itoa(d.ID), "name": d.Name, "ipList": d.IPList, "assets": assets,
+		"policy": ref(d.Policy), "repository": ref(d.Repository), "zone": ref(d.Zone),
+		"schedule": map[string]any{"type": "ical", "repeatRule": d.RepeatRule}}
+}
+
+func (s *Server) readPolicy(w http.ResponseWriter, id string) {
+	for _, p := range s.o.Policies {
+		if strconv.Itoa(p.ID) != id {
+			continue
+		}
+		d := s.o.PolicyDetails[p.ID]
+		fams := []map[string]any{}
+		for i, f := range d.Families {
+			plugins := []map[string]any{}
+			for _, pl := range f.Plugins {
+				plugins = append(plugins, map[string]any{"id": pl})
+			}
+			fams = append(fams, map[string]any{"id": strconv.Itoa(i + 1), "name": f.Name, "state": f.State, "plugins": plugins})
+		}
+		writeOK(w, map[string]any{"id": id, "name": p.Name, "modifiedTime": strconv.FormatInt(d.ModifiedTime, 10), "families": fams})
+		return
+	}
+	writeError(w, 403, 143, "Policy not found")
+}
+
+func (s *Server) readAssetList(w http.ResponseWriter, id string) {
+	for _, a := range s.o.AssetLists {
+		if strconv.Itoa(a.ID) != id {
+			continue
+		}
+		view := []map[string]any{}
+		for repo, ips := range a.Viewable {
+			view = append(view, map[string]any{"repository": map[string]any{"id": strconv.Itoa(repo)}, "ipList": ips})
+		}
+		tf := map[string]any{"definedIPs": a.DefinedIPs, "definedDNSNames": a.DefinedDNSNames}
+		if a.Rules != "" {
+			tf["rules"] = map[string]any{"operator": "all", "children": []any{map[string]any{"type": "clause", "value": a.Rules}}}
+		}
+		out := map[string]any{"id": id, "name": a.Name, "type": a.Type, "typeFields": tf}
+		if a.Viewable != nil {
+			out["viewableIPs"] = view
+		}
+		writeOK(w, out)
+		return
+	}
+	writeError(w, 403, 143, "Asset not found")
 }
 
 func (s *Server) repoList() []*repo {
@@ -1018,7 +1134,8 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sev := s.severityFilter(q)
-	ipf := s.ipFilter(q)
+	ipf := s.listFilter(q, "ip")
+	plugins := s.listFilter(q, "pluginID")
 	now := s.now()
 	seenWin, seenOK := s.window(q, "lastSeen", now)
 	mitWin, mitOK := s.window(q, "lastMitigated", now)
@@ -1038,7 +1155,11 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 			row["lastSeen"] = strconv.FormatInt(s.at(h.LastSeen, now), 10)
 			rows = append(rows, row)
 		case "vulndetails":
-			vulns := append([]Vuln{{PluginID: "19506", Name: "Nessus Scan Information", Family: "Settings"}}, h.Vulns...)
+			info := Vuln{PluginID: "19506", Name: "Nessus Scan Information", Family: "Settings", Output: h.ScanInfo}
+			if h.ScanInfo != "" {
+				info.LastSeen = h.LastSeen
+			}
+			vulns := append([]Vuln{info}, h.Vulns...)
 			if at, ok := fixedAt[ip]; ok {
 				// Removed by an empty-result import: every open result
 				// shows as mitigated at the import.
@@ -1055,7 +1176,7 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 				if sev != nil && !sev[v.Severity] {
 					continue
 				}
-				if v.Mitigated != patched {
+				if v.Mitigated != patched || (plugins != nil && !plugins[v.PluginID]) {
 					continue
 				}
 				if seenOK && !seenWin(s.at(v.LastSeen, now)) {
@@ -1069,6 +1190,7 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 				row["severity"] = map[string]any{"id": strconv.Itoa(v.Severity)}
 				row["port"], row["protocol"] = strconv.Itoa(v.Port), v.Protocol
 				row["cve"], row["synopsis"], row["solution"] = v.CVE, v.Synopsis, v.Solution
+				row["pluginText"] = v.Output
 				row["family"] = map[string]any{"id": "1", "name": v.Family}
 				if v.CVSSV3 > 0 {
 					row["cvssV3BaseScore"] = strconv.FormatFloat(v.CVSSV3, 'f', 1, 64)
@@ -1113,7 +1235,7 @@ func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) hostRow(h *Host, repo int) map[string]any {
 	return map[string]any{"ip": h.IP, "dnsName": h.DNSName, "netbiosName": h.NetBIOS, "macAddress": h.MAC,
-		"operatingSystem": h.OS, "repository": map[string]any{"id": strconv.Itoa(repo), "name": s.repoName(repo)}}
+		"operatingSystem": h.OS, "hostUUID": h.UUID, "repository": map[string]any{"id": strconv.Itoa(repo), "name": s.repoName(repo)}}
 }
 
 // repoFilter reads the documented repository filter, value {"id": N} (one
@@ -1142,10 +1264,10 @@ func (s *Server) repoFilter(q analysisBody) map[int]bool {
 	return nil
 }
 
-// ipFilter reads the ip filter: a comma-separated list of addresses.
-func (s *Server) ipFilter(q analysisBody) map[string]bool {
+// listFilter reads the ip or pluginID filter: a comma-separated list.
+func (s *Server) listFilter(q analysisBody, name string) map[string]bool {
 	for _, f := range q.Query.Filters {
-		if f.FilterName != "ip" {
+		if f.FilterName != name {
 			continue
 		}
 		var v string

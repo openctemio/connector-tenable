@@ -42,6 +42,7 @@ instances:
     secret_key_file: /run/secrets/tenable_sc_secret_key
     allow:
       operations: [sync]                # add "scan" to let OpenCTEM launch scans
+      read_scope: true                  # optional; false keeps the configured scope here (see "Configured scope")
       repositories: [5, 7]              # required: nothing is read without it
       # Only with operations: [sync, scan]:
       scan_policies: [1000003]          # policies a launched scan may use (required for scan)
@@ -336,6 +337,69 @@ dropped and counted (`skipped.other_repository`): the API reference says
 filter operators are not validated, so the connector never relies on the
 filter alone.
 
+### What the user must see for the configured scope
+
+The configured scope is read with `GET` requests only. The user needs to see
+the scan definitions, the asset lists they use and the repositories you
+allowed. Reading scan zones may need a higher role than viewing
+vulnerabilities; give it only if you want the zones shown. What the user
+cannot read is reported as "cannot read", never as empty.
+
+One Tenable.sc for several organizations: give each organization its own
+Tenable.sc user, in a group that sees only its repository. Whoever holds a
+key can read everything that key sees, so the key is the boundary, not this
+connector's allow-list. A sync reports how many repositories the key reads
+beyond the allowed ones (`scope.extra_repositories`, a count only).
+
+## Host checks
+
+OpenCTEM closes a finding only when a check of the same machine proves the
+vulnerability was looked for and not found. When the platform asks for them
+(`host_checks`), the connector reports one check per machine, from
+Tenable.sc's own information plugins, as the asset property
+`tenable_host_check`:
+
+| Field | From |
+|---|---|
+| Time, plugin feed, credentialed login | Plugin 19506 (Nessus Scan Information) |
+| Login problems (`failed`, or `no` credentials) | Plugins 21745, 104410, 110385, 117885, 117886 and 110723 |
+| Open ports | Port scanners and service detection (10335, 11219, 14272, 14274, 34220, 34277, 22964) |
+| Checks in the policy | `GET /rest/policy/{id}`: a family counts as a whole only when Tenable.sc says `enabled`; a mixed one counts by the plugins it lists |
+| What was found | A launched scan only: every row of the result, at most 5,000 |
+
+- A launched scan (`connector_scan`) reports a check for every host it
+  finished, with or without findings.
+- A sync reports a check only for the machines whose vulnerabilities
+  Tenable.sc marked mitigated since the last one (at most 20,000).
+- What is not known is sent as unknown: a policy the user cannot read, one
+  edited after the scan, two policies of one name, a scan that does not say
+  whether the login worked. The finding then stays open in OpenCTEM.
+- A failure to read this evidence never fails the sync or the scan; it is
+  listed in `host_check_warnings`.
+
+These fields follow the documented shapes and are not yet verified against a
+real Tenable.sc.
+
+## Configured scope
+
+When the platform asks for it (`scope`), a sync also reports what Tenable.sc
+is set to scan, so OpenCTEM can show which assets it covers:
+
+- the scan definitions that import into a repository you allowed (targets,
+  schedule, policy, zone), except the ones this connector created;
+- only what those scans use: their asset lists (a computed list as the
+  addresses it resolves to in the allowed repositories), repositories and
+  zones.
+
+Scans into other repositories are counted, never named. Nothing is written
+to Tenable.sc. The scope travels in the report extension
+`io.openctem/source_scope`, in numbered parts, with the kinds the user cannot
+read under `gaps`; OpenCTEM keeps the last scope when a part is missing.
+Caps per sync: 5,000 scans, 10,000 asset lists, 50,000 ranges and 100,000
+names; what is over a cap is reported as left out, with the count.
+
+`read_scope: false` in the instance's `allow` block turns it off.
+
 ## What is sent to OpenCTEM
 
 - Reports are CTIS 2.0 documents (media type `application/vnd.ctis+json;
@@ -366,7 +430,11 @@ filter alone.
   last mitigation as `source_lifecycle.last_fixed_at`, and the open or
   mitigated state. Mitigated rows carry the status `resolved`; the platform
   decides what to do with them.
-- On completion: counts, the Tenable.sc version and the licensed and active
+- When asked, the host checks and the configured scope described above.
+- On completion: a digest of the Tenable.sc certificate's public key
+  (`instance_fingerprint`, so two connectors to one console can be told; it
+  names no host), the optional parts this connector supports (`features`),
+  counts, the Tenable.sc version and the licensed and active
   IP counts. Never the URL or the keys.
 
 Every Tenable.sc response is treated as untrusted: size caps, per-field

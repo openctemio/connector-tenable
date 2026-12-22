@@ -27,7 +27,15 @@ const (
 	IncludeVulns     = "vulns"
 	IncludeMitigated = "mitigated"
 	IncludePlugins   = "plugins"
+	// IncludeHostChecks and IncludeScope came with v0.4.0. A platform asks
+	// for them only after this connector named them in a sync result
+	// ("features"): older ones refuse an include they do not know.
+	IncludeHostChecks = "host_checks"
+	IncludeScope      = "scope"
 )
+
+// features are the optional includes this connector knows.
+var features = []string{IncludeHostChecks, IncludeScope}
 
 const (
 	maxPayloadBytes          = 64 << 10
@@ -197,7 +205,7 @@ func (e *SyncExecutor) admit(raw json.RawMessage) (*syncJob, error) {
 	}
 	for _, k := range p.Include {
 		switch k {
-		case IncludeHosts, IncludeVulns, IncludeMitigated, IncludePlugins:
+		case IncludeHosts, IncludeVulns, IncludeMitigated, IncludePlugins, IncludeHostChecks, IncludeScope:
 			job.include[k] = true
 		default:
 			return nil, fmt.Errorf("%w: unknown include %q", ErrRefused, sanitizeText(k, 32))
@@ -236,6 +244,9 @@ type syncCounts struct {
 	skippedRotation, skippedRotationRows int
 	pluginErrors, pluginsSkipped         int
 	ipCollisions                         int
+	// hostChecks reported; hostChecksMissing: machines without a finished
+	// scan on record; hostChecksSkipped: machines over the cap.
+	hostChecks, hostChecksMissing, hostChecksSkipped int
 }
 
 type syncRun struct {
@@ -264,6 +275,16 @@ type syncRun struct {
 	// rows are never reported.
 	rotationRepoIDs, rotationRepoNames map[string]bool
 	rotationUnknown                    bool
+
+	// evidence collects host check rows (nil: none wanted); evidenceInto
+	// redirects one query's rows. mitigatedIPs are, per repository, the
+	// machines whose mitigated rows need a check.
+	evidence, evidenceInto *hostEvidence
+	mitigatedIPs           map[string]map[string]bool
+	mitigatedHosts         int
+	evidenceWarnings       []string
+	scope                  *scopeResult
+	scopePart              *scopePart // sent with the next report
 
 	newestSeen, newestMitigated time.Time
 	counts                      syncCounts
@@ -311,6 +332,16 @@ func (r *syncRun) execute() error {
 	}
 	if err := r.flush(); err != nil {
 		return err
+	}
+	if r.job.include[IncludeHostChecks] && r.mitigatedHosts > 0 {
+		if err := r.syncHostChecks(); err != nil {
+			return err
+		}
+	}
+	if r.job.include[IncludeScope] {
+		if err := r.pushScope(); err != nil {
+			return err
+		}
 	}
 	r.readCatalog()
 	return nil
@@ -598,8 +629,12 @@ func (r *syncRun) query(q repoQuery, state string) error {
 				continue
 			}
 			r.noteHost(h)
+			if state == stateOpen {
+				r.evidence.add(h, row, true)
+			}
 			f, ra := r.mapper.finding(row, h, state)
 			if state == stateMitigated {
+				r.noteMitigatedHost(h)
 				r.counts.mitigated++
 				r.newestMitigated = later(r.newestMitigated, r.mapper.timestamp(row.LastMitigated))
 			} else {
@@ -767,7 +802,7 @@ func (r *syncRun) add(f ctis.Finding, ra rowAssets) error {
 // flush pushes the pending findings and their assets as one report bound
 // to the command.
 func (r *syncRun) flush() error {
-	if len(r.pending) == 0 && len(r.assets) == 0 {
+	if len(r.pending) == 0 && len(r.assets) == 0 && r.scopePart == nil {
 		return nil
 	}
 	// metadata.id stays empty: the client stamps a producer-generated UUIDv7
@@ -802,6 +837,7 @@ func (r *syncRun) flush() error {
 	for _, k := range keys {
 		report.Relationships = append(report.Relationships, r.rels[k])
 	}
+	attachScope(report, r.scopePart)
 	res, err := r.e.Pusher.PushFindings(r.ctx, report)
 	if err != nil {
 		return fmt.Errorf("push report %d: %w", r.chunk, err)
@@ -814,6 +850,7 @@ func (r *syncRun) flush() error {
 	r.pending = nil
 	r.assets = nil
 	r.rels = nil
+	r.scopePart = nil
 	return nil
 }
 
@@ -872,6 +909,7 @@ func (r *syncRun) metadata(dur time.Duration) map[string]any {
 		"plugins":       r.counts.plugins,
 		"ip_collisions": r.counts.ipCollisions,
 		"truncated":     false,
+		"features":      features,
 		"duration_ms":   dur.Milliseconds(),
 	}
 	if r.job.mode == ModeIncremental {
@@ -886,6 +924,18 @@ func (r *syncRun) metadata(dur time.Duration) map[string]any {
 	}
 	if r.catalog != nil {
 		md["catalog"] = r.catalog
+	}
+	if r.job.include[IncludeHostChecks] {
+		md["host_checks"] = r.counts.hostChecks
+		md["host_checks_missing"] = r.counts.hostChecksMissing
+		md["host_checks_skipped"] = r.counts.hostChecksSkipped
+	}
+	if len(r.evidenceWarnings) > 0 {
+		md["host_check_warnings"] = r.evidenceWarnings
+	}
+	r.scope.metadata(md)
+	if fp := r.client.Fingerprint(); fp != "" {
+		md["instance_fingerprint"] = fp
 	}
 	if r.rotationUnknown {
 		md["warnings"] = []string{"the licence rotation repositories could not be read, so no mitigated results were reported"}
