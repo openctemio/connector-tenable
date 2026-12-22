@@ -51,6 +51,8 @@ type ScanPayload struct {
 	ZoneID         int      `json:"zone_id,omitempty"`
 	MaxScanSeconds int      `json:"max_scan_seconds,omitempty"`
 	MinSeverity    *int     `json:"min_severity,omitempty"`
+	// HostChecks asks for a host check per scanned host (hostcheck.go).
+	HostChecks bool `json:"host_checks,omitempty"`
 	// LicenceGuard, when set, asks the sensor to launch only if Tenable.sc
 	// has the IP licence capacity the batch needs (licence-aware coverage).
 	LicenceGuard *LicenceGuard `json:"licence_guard,omitempty"`
@@ -176,6 +178,7 @@ type scanJob struct {
 	zoneID      int
 	maxSeconds  int
 	minSeverity int
+	hostChecks  bool
 }
 
 // Execute runs one scan: admission, create, launch, poll, pull, delete.
@@ -302,7 +305,7 @@ func (e *ScanExecutor) admit(ctx context.Context, raw json.RawMessage) (*scanJob
 		return nil, fmt.Errorf("%w: reimport_scan_result_id must be positive", ErrRefused)
 	}
 	job := &scanJob{inst: inst, policyID: p.PolicyID, repoID: p.RepositoryID, zoneID: p.ZoneID,
-		rotation: p.RotationRepository, recycle: p.RecycleRepository}
+		rotation: p.RotationRepository, recycle: p.RecycleRepository, hostChecks: p.HostChecks}
 	if p.RotationRepository {
 		job.mode = mode
 	}
@@ -519,6 +522,9 @@ type scanRun struct {
 	assessed   *assessedHosts
 	outcomes   []outcome.Target
 	counts     outcomeCounts
+
+	hostChecks       int
+	evidenceWarnings []string
 }
 
 // Final Tenable.sc states. Anything else is still in progress.
@@ -932,6 +938,9 @@ func (r *scanRun) pull() error {
 		version:  r.version,
 		assessed: r.assessed,
 	}
+	if r.job.hostChecks {
+		sr.evidence = newHostEvidence()
+	}
 	if err := sr.queries(sr.vulnQueries("individual"), stateOpen); err != nil {
 		return fmt.Errorf("read scan result %s: %w", r.resultID, err)
 	}
@@ -943,6 +952,12 @@ func (r *scanRun) pull() error {
 	}
 	if err := sr.flush(); err != nil {
 		return err
+	}
+	if r.job.hostChecks {
+		if err := sr.scanHostChecks(r.job.policyID, r.reimported); err != nil {
+			return fmt.Errorf("host checks of scan result %s: %w", r.resultID, err)
+		}
+		r.hostChecks, r.evidenceWarnings = sr.counts.hostChecks, sr.evidenceWarnings
 	}
 	r.open, r.hosts, r.plugins, r.reports = sr.counts.open, sr.counts.hosts, sr.counts.plugins, sr.counts.reports
 	return nil
@@ -973,6 +988,12 @@ func (r *scanRun) metadata() map[string]any {
 		"assessed_targets":    r.counts.assessed,
 		"unreachable_targets": r.counts.unreachable,
 		"unfinished_targets":  r.counts.unfinished,
+	}
+	if r.job.hostChecks {
+		md["host_checks"] = r.hostChecks
+		if len(r.evidenceWarnings) > 0 {
+			md["host_check_warnings"] = r.evidenceWarnings
+		}
 	}
 	if r.state.TotalIPs > 0 {
 		md["completed_ips"] = r.state.CompletedIPs

@@ -190,6 +190,9 @@ type Allow struct {
 	ScanZones         []int
 	MaxTargetsPerScan int
 	MaxScanSeconds    int
+	// NoScope: the owner turned reading the configured scope off
+	// (read_scope: false; on by default, read only).
+	NoScope bool
 }
 
 // AllowsRepository reports whether id may be read.
@@ -288,6 +291,7 @@ type fileAllow struct {
 	ScanZones         []int    `yaml:"scan_zones"`
 	MaxTargetsPerScan int      `yaml:"max_targets_per_scan"`
 	MaxScanSeconds    int      `yaml:"max_scan_seconds"`
+	ReadScope         *bool    `yaml:"read_scope"`
 }
 
 type fileLimits struct {
@@ -586,7 +590,7 @@ func keyValue(file, raw, what string) (string, error) {
 }
 
 func buildAllow(fa fileAllow) (Allow, error) {
-	a := Allow{Operations: map[string]bool{}}
+	a := Allow{Operations: map[string]bool{}, NoScope: fa.ReadScope != nil && !*fa.ReadScope}
 	if len(fa.Operations) == 0 {
 		return a, errors.New("operations is required (sync and/or scan)")
 	}

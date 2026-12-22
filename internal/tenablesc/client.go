@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/openctemio/sdk-go/pkg/httpsec"
@@ -40,6 +42,16 @@ var (
 	ErrBlockedAddress     = errors.New("tenable.sc address is loopback, link-local, metadata, multicast or unspecified")
 	ErrTooManyRecords     = errors.New("tenable.sc query has more records than limits.max_records")
 )
+
+// Fingerprint identifies the Tenable.sc installation this client talked to:
+// the digest of its certificate's public key, the same whatever host name or
+// address reaches it. It names no host. "" before the first answer.
+func (c *Client) Fingerprint() string {
+	if fp := c.spki.Load(); fp != nil {
+		return "spki-sha256:" + *fp
+	}
+	return ""
+}
 
 // APIError is an error envelope (error_code != 0).
 type APIError struct {
@@ -78,6 +90,8 @@ type Client struct {
 	jitter    func(d time.Duration) time.Duration
 	attempts  int
 	reqTimout time.Duration
+	// spki is the SHA-256 of the server certificate's public key (hex).
+	spki atomic.Pointer[string]
 }
 
 // clientOptions are test seams, unexported on purpose: production code has
@@ -310,6 +324,12 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, errorBodyReadLimit))
 		_ = resp.Body.Close()
 	}()
+
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 && c.spki.Load() == nil {
+		sum := sha256.Sum256(resp.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		fp := hex.EncodeToString(sum[:])
+		c.spki.Store(&fp)
+	}
 
 	switch {
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
