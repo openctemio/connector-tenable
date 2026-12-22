@@ -16,6 +16,40 @@ Unreleased changes are kept one file per change in
 
 ## [Unreleased]
 
+## [v0.4.0] — 2026-12-22
+
+### Added: host checks, the proof a finding is fixed
+
+- When the platform asks for them, a launched scan reports a check of every host it finished, and a sync a check of every machine whose vulnerabilities Tenable.sc marked mitigated: when it was scanned, whether the login worked, the plugin feed, the checks in the policy, the open ports and (for a scan) everything it reported. What is not known is sent as unknown.
+- A failure to read this evidence never fails the sync or the scan.
+
+### Added: the configured scope
+
+- When the platform asks for it, a sync reports the scan definitions that import into an allowed repository and what they use (asset lists, repositories, zones), read only. Scans into other repositories are counted, never named. What the user cannot read is reported as such, never as empty.
+- `allow.read_scope: false` turns it off.
+- A sync result names the optional parts this connector supports (`features`), how many repositories the key reads beyond the allowed ones, and a digest of the Tenable.sc certificate's public key.
+
+No change is needed on upgrade. A platform that does not ask gets the same reports as before.
+
+### Changed: a purge succeeds once the addresses are gone
+
+- A purge no longer needs the licence count to drop at once (Tenable.sc may
+  refresh it later), which stopped rotation for no reason. The licence guard
+  before each launch still refuses a batch that does not fit. The result
+  reports `purged_repository_name`, `purged_repository_id`,
+  `rotation_repository_id`, `rotation_repository_name` and
+  `licence_count_pending`; a batch that fails after its purge names the
+  removal (count and repository) in its error.
+- The Tenable.sc mock gains `purge_as_fixed` and `licence_refresh_reads`.
+
+### Fixed: licence rotation by purge never closes findings from the rotation repository
+
+- `connector_sync` no longer reports mitigated results from the purge or
+  recycle repositories: after a purge Tenable.sc may list the removed hosts'
+  vulnerabilities as fixed. If the rotation repositories cannot be read, no
+  mitigated result is reported and the sync carries a warning. Findings now
+  carry `tenable_repository_id`.
+
 ## [v0.3.0] — 2026-12-18
 
 ### Security: Go 1.27.4
