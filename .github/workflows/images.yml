@@ -9,8 +9,8 @@ name: Images
 # - a v* tag: publish `vX.Y.Z` and `vX`.
 #
 # Every published image is signed with cosign, keyless (Sigstore): the
-# certificate names this workflow in openctemio/connector-tenable. Each
-# platform image carries an SBOM and a build provenance attestation. Verify:
+# certificate names this workflow in openctemio/connector-tenable. The index carries
+# signed build provenance and each platform image a signed SPDX SBOM. Verify:
 #
 #   cosign verify ghcr.io/openctemio/connector-tenable@sha256:<digest> \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -145,7 +145,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push by digest (with SBOM and provenance)
+      # No buildx attestation: it records the event that started the build.
+      # The publish job signs provenance and SBOM for what is pushed.
+      - name: Push by digest
         if: needs.prepare.outputs.publish == 'true'
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -155,8 +157,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: VERSION=${{ needs.prepare.outputs.version }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.NAME }},push-by-digest=true,name-canonical=true,push=true
-          provenance: mode=max
-          sbom: true
+          provenance: false
+          sbom: false
 
       - name: Export the digest
         if: needs.prepare.outputs.publish == 'true'
@@ -181,16 +183,20 @@ jobs:
     needs: [prepare, build]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
       # Keyless signing: cosign exchanges the job OIDC token for a
       # short-lived certificate naming this workflow.
       id-token: write
+      attestations: write
     env:
       NAME: connector-tenable
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
@@ -221,6 +227,12 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Check the pushed index
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/check_published_image.py "${REGISTRY}/${NAME}@${DIGEST}"
+
       - name: Sign (cosign keyless) and verify
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
@@ -232,6 +244,20 @@ jobs:
           cosign verify "$image" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/${WORKFLOW_REF}" > /dev/null
+
+      # Signed provenance of the index, without the event that started the
+      # build: gh attestation verify oci://<image>@<digest> -R <repository>
+      - uses: ./.github/actions/attest-provenance
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.NAME }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Attest the SBOM of each platform image
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: bash .github/scripts/attest-sbom.sh "${REGISTRY}/${NAME}" "$DIGEST"
 
       - name: Moving tags (after signing)
         env:
